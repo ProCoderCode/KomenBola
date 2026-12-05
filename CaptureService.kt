@@ -72,7 +72,9 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var candHome = ""
     private var candAway = ""
     private var candNames = 0
-    private var poss = 0          // 1 = MENYERANG, 2 = BERTAHAN, 3 = SEIMBANG
+    private var poss = 0          // formasi pasukan awak: 1 = MENYERANG, 2 = BERTAHAN, 3 = SEIMBANG
+    private var candStance = 0
+    private var candStanceCount = 0
     private var holder: String? = null
     private var holderAt = 0L
     private var candName = ""
@@ -191,6 +193,11 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun mineName(): String {
+        val side = getSharedPreferences("p", MODE_PRIVATE).getInt("mySide", 0)
+        return if (side == 0) (homeName ?: "tuan rumah") else (awayName ?: "pasukan tamu")
+    }
+
     private fun nice(s: String): String =
         s.trim().lowercase().split(" ").filter { it.isNotEmpty() }
             .joinToString(" ") { w -> w.replaceFirstChar { c -> c.uppercase() } }
@@ -300,7 +307,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             val hh = img.height
             score = crop(bmp, w, hh, pr.getInt("left", 2), pr.getInt("top", 0), pr.getInt("right", 40), pr.getInt("bottom", 12))
             tickN++
-            // kawasan tambahan dibaca bergilir: 1 = kotak PENGGANTI, 2 = label bola + nama pemain, 3 = skrin nama pasukan
+            // kawasan tambahan dibaca bergilir: 1 = kotak PENGGANTI, 2 = label formasi + nama pemain, 3 = skrin nama pasukan
             kind = when (tickN % 4) {
                 0, 2 -> 2
                 1 -> 1
@@ -330,9 +337,18 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             2 -> {
                 val txt = r.text
                 val u = txt.uppercase()
-                if (u.contains("MENYERANG")) { poss = 1; possAt = now }
-                else if (u.contains("BERTAHAN")) { poss = 2; possAt = now }
-                else if (u.contains("SEIMBANG")) { poss = 3; possAt = now }
+                val st = if (u.contains("MENYERANG")) 1 else if (u.contains("BERTAHAN")) 2 else if (u.contains("SEIMBANG")) 3 else 0
+                if (st != 0) {
+                    if (st == candStance) candStanceCount++ else { candStance = st; candStanceCount = 1 }
+                    if (candStanceCount >= 2) {
+                        if (poss != st) {
+                            val prev = poss
+                            poss = st
+                            if (prev != 0 && !ended && h >= 0) say(Stance.change(mineName(), st))
+                        }
+                        possAt = now
+                    }
+                }
                 val cand = txt.lines().map { it.replace(Regex("[0-9]+"), " ").trim() }
                     .filter { l ->
                         val up = l.uppercase()
@@ -350,7 +366,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
                             if (holder != nm2) {
                                 val prev = holder
                                 holder = nm2
-                                if (prev != null && poss != 2 && now - lastHolderSay > 15000 &&
+                                if (prev != null && now - lastHolderSay > 15000 &&
                                     tts?.isSpeaking != true && !ended && h >= 0
                                 ) {
                                     lastHolderSay = now
@@ -401,10 +417,9 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             }
         }
     }
-
-    private fun handle(raw: String) {
+        private fun handle(raw: String) {
         val t = raw.replace("\n", " ")
-        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute\nPasukan: ${homeName} lwn ${awayName}  Bola: $poss  Pemain: ${holder}")
+        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute\nPasukan: ${homeName} lwn ${awayName}  Formasi: $poss  Pemain: ${holder}")
 
         if (ftRegex.containsMatchIn(t)) ftHits++ else ftHits = 0
         if (htRegex.containsMatchIn(t)) htHits++ else htHits = 0
@@ -467,4 +482,69 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         val now = System.currentTimeMillis()
         if (now < nextFill) return
         nextFill = now + 14000 + Random.nextLong(10000)
- 
+        if (tts?.isSpeaking == true) return
+        val early = now - matchStart < 90000 && maxMinute <= 12
+        val mine = mineName()
+        val hd = holder
+        val roll = Random.nextInt(100)
+        val line = if (early && roll < 70) {
+            Lines.early()
+        } else if (hd != null && now - holderAt < 8000 && roll < 45) {
+            Players.ball(hd)
+        } else if (poss != 0 && now - possAt < 10000 && roll < 70) {
+            when (poss) {
+                1 -> if (Random.nextInt(100) < 60) Lines.attack(mine) else Stance.steady(mine, 1)
+                2 -> if (Random.nextInt(100) < 60) Lines.defend(mine) else Stance.steady(mine, 2)
+                else -> Stance.steady(mine, 3)
+            }
+        } else when (Random.nextInt(100)) {
+            in 0..24 -> Extras.situation(h, a, maxMinute)
+            in 25..64 -> Lines.general()
+            in 65..84 -> Extras.filler()
+            else -> Commentary.filler()
+        }
+        say(line)
+    }
+
+    private fun checkMarks() {
+        if (h < 0 || ended) return
+        for (mk in marks) {
+            if (mk in spoken || mk > maxMinute) continue
+            spoken.add(mk)
+            if (maxMinute - mk <= 4) {
+                say(if (mk >= 90) Lines.extraTime() else Extras.milestone(mk, h, a), false, 1)
+                nextFill = System.currentTimeMillis() + 12000
+            }
+        }
+    }
+
+    private fun halfTime() {
+        if (halfDone || ended) return
+        halfDone = true
+        say(Lines.halfTime(), true)
+    }
+
+    private fun finishMatch() {
+        if (ended) return
+        ended = true
+        if (h < 0) { say("Wisel penamat dibunyikan! Terima kasih kerana mengikuti perlawanan ini.", true); return }
+        val lines = Commentary.fullTime(h, a)
+        lines.forEachIndexed { idx, s ->
+            say(s, idx == 0, when (idx) { 0, 1 -> 1; 3 -> 2; else -> 0 })
+            if (idx == 1 || idx == 2) tts?.playSilentUtterance(500, TextToSpeech.QUEUE_ADD, "s$idx")
+        }
+    }
+
+    override fun onDestroy() {
+        running = false
+        handler?.removeCallbacksAndMessages(null)
+        try { info?.let { wm?.removeView(it) } } catch (_: Exception) {}
+        try { vd?.release() } catch (_: Exception) {}
+        try { reader?.close() } catch (_: Exception) {}
+        try { projection?.stop() } catch (_: Exception) {}
+        tts?.stop(); tts?.shutdown()
+        recognizer.close()
+        thread?.quitSafely()
+        super.onDestroy()
+    }
+}
