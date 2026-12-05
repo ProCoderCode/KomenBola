@@ -63,6 +63,9 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var nb: Notification.Builder? = null
     private var style: Notification.BigTextStyle? = null
     private var lastNotifAt = 0L
+    private var lowCount = 0
+    private val spoken = mutableSetOf<Int>()
+    private val marks = listOf(5, 15, 30, 40, 60, 70, 80, 85, 88)
 
     private val ftRegex = Regex("\\bFT\\b|FULL\\s*TIME", RegexOption.IGNORE_CASE)
     private val htRegex = Regex("\\bHT\\b|HALF\\s*TIME", RegexOption.IGNORE_CASE)
@@ -129,14 +132,20 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             t.setLanguage(Locale("id", "ID"))
         }
         try {
-            val best = t.voices
-                ?.filter { it.locale.language == "ms" || it.locale.language == "in" }
-                ?.sortedWith(
-                    compareByDescending<android.speech.tts.Voice> { it.locale.language == "ms" }
-                        .thenByDescending { it.quality }
-                )
-                ?.firstOrNull()
-            if (best != null) t.voice = best
+            val vn = getSharedPreferences("p", MODE_PRIVATE).getString("voiceName", "") ?: ""
+            val chosen = if (vn.isNotEmpty()) t.voices?.firstOrNull { it.name == vn } else null
+            if (chosen != null) {
+                t.voice = chosen
+            } else {
+                val best = t.voices
+                    ?.filter { it.locale.language == "ms" || it.locale.language == "in" }
+                    ?.sortedWith(
+                        compareByDescending<android.speech.tts.Voice> { it.locale.language == "ms" }
+                            .thenByDescending { it.quality }
+                    )
+                    ?.firstOrNull()
+                if (best != null) t.voice = best
+            }
         } catch (_: Exception) {}
         ttsReady = true
         say("Komentator sedia. Mulakan perlawanan!", true)
@@ -146,10 +155,11 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private fun say(text: String, flush: Boolean = false, mood: Int = 0) {
         if (!ttsReady) return
         val t = tts ?: return
+        val base = getSharedPreferences("p", MODE_PRIVATE).getInt("pitch", 100) / 100f
         when (mood) {
-            1 -> { t.setPitch(1.12f); t.setSpeechRate(1.2f) }
-            2 -> { t.setPitch(0.95f); t.setSpeechRate(0.88f) }
-            else -> { t.setPitch(1.0f); t.setSpeechRate(1.03f) }
+            1 -> { t.setPitch(base * 1.12f); t.setSpeechRate(1.2f) }
+            2 -> { t.setPitch(base * 0.95f); t.setSpeechRate(0.88f) }
+            else -> { t.setPitch(base); t.setSpeechRate(1.03f) }
         }
         val splitter = if (mood == 2) Regex("(?<=[.!?,])\\s+") else Regex("(?<=[.!?])\\s+")
         val parts = text.split(splitter).filter { it.isNotBlank() }
@@ -267,7 +277,14 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
         timeRegex.find(t)?.let {
             val m = it.groupValues[1].toIntOrNull() ?: 0
-            if (m in 0..130 && m > maxMinute) maxMinute = m
+            val ok = (maxMinute == 0 && m in 1..95) || (m >= maxMinute && m <= maxMinute + 6)
+            if (ok) {
+                maxMinute = m; lowCount = 0
+            } else if (m in 1..95 && m < maxMinute - 10) {
+                lowCount++
+                if (lowCount >= 5) { maxMinute = m; lowCount = 0; spoken.clear() }
+            }
+            checkMarks()
         }
 
         // tamat hanya bila teks FT dikesan 2 kali berturut-turut dan skor sudah diketahui
@@ -283,14 +300,14 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
         if (h == -1) {
             h = nh; a = na
-            nextFill = System.currentTimeMillis() + 45000
+            nextFill = System.currentTimeMillis() + 20000
             return
         }
 
         if (nh == 0 && na == 0 && h + a > 0 && candCount >= 3) {
-            h = 0; a = 0; ended = false; halfDone = false; maxMinute = 0
+            h = 0; a = 0; ended = false; halfDone = false; maxMinute = 0; spoken.clear()
             say(Commentary.kickoff(), true, 1)
-            nextFill = System.currentTimeMillis() + 45000
+            nextFill = System.currentTimeMillis() + 20000
             return
         }
         if (nh == h && na == a) { if (!ended) maybeFill(); return }
@@ -300,7 +317,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             val left = nh > h
             h = nh; a = na
             say(Commentary.goal(left, nh, na), true, 1)
-            nextFill = System.currentTimeMillis() + 40000
+            nextFill = System.currentTimeMillis() + 15000
         } else if (!ended && candCount >= 4) {
             h = nh; a = na
         }
@@ -311,8 +328,26 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         if (!pr.getBoolean("filler", true) || ended) return
         val now = System.currentTimeMillis()
         if (now < nextFill) return
-        nextFill = now + 35000 + Random.nextLong(20000)
-        if (tts?.isSpeaking == false) say(Commentary.filler())
+        nextFill = now + 14000 + Random.nextLong(10000)
+        if (tts?.isSpeaking == true) return
+        val line = when (Random.nextInt(100)) {
+            in 0..39 -> Extras.situation(h, a, maxMinute)
+            in 40..69 -> Extras.filler()
+            else -> Commentary.filler()
+        }
+        say(line)
+    }
+
+    private fun checkMarks() {
+        if (h < 0 || ended) return
+        for (mk in marks) {
+            if (mk in spoken || mk > maxMinute) continue
+            spoken.add(mk)
+            if (maxMinute - mk <= 4) {
+                say(Extras.milestone(mk, h, a), false, 1)
+                nextFill = System.currentTimeMillis() + 12000
+            }
+        }
     }
 
     private fun halfTime() {
