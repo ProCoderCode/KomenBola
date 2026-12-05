@@ -47,6 +47,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var busy = false
     private var running = false
 
+    // keadaan perlawanan
     private var h = -1
     private var a = -1
     private var candH = -1
@@ -55,8 +56,13 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var maxMinute = 0
     private var ended = false
     private var halfDone = false
-    private var missCount = 0
-    private var nextFill = 0L
+    private var nextFill = Long.MAX_VALUE
+    private var ftHits = 0
+    private var htHits = 0
+    private var nm: NotificationManager? = null
+    private var nb: Notification.Builder? = null
+    private var style: Notification.BigTextStyle? = null
+    private var lastNotifAt = 0L
 
     private val ftRegex = Regex("\\bFT\\b|FULL\\s*TIME", RegexOption.IGNORE_CASE)
     private val htRegex = Regex("\\bHT\\b|HALF\\s*TIME", RegexOption.IGNORE_CASE)
@@ -73,8 +79,8 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             "STOP" -> { stopSelf(); return START_NOT_STICKY }
         }
         if (running) return START_NOT_STICKY
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("komen", "Komen Bola", NotificationManager.IMPORTANCE_LOW))
+        nm = getSystemService(NotificationManager::class.java)
+        nm!!.createNotificationChannel(NotificationChannel("komen", "Komen Bola", NotificationManager.IMPORTANCE_LOW))
         fun act(name: String, label: String): Notification.Action {
             val pi = PendingIntent.getService(
                 this, name.hashCode(), Intent(this, CaptureService::class.java).setAction(name),
@@ -82,14 +88,17 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             )
             return Notification.Action.Builder(android.R.drawable.ic_media_pause, label, pi).build()
         }
-        val n = Notification.Builder(this, "komen")
+        style = Notification.BigTextStyle().bigText("Menunggu skrin game...")
+        nb = Notification.Builder(this, "komen")
             .setContentTitle("Komen Bola aktif")
-            .setContentText("Komentar membaca skrin game")
+            .setContentText("Menunggu skrin game...")
+            .setStyle(style)
+            .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .addAction(act("HALF", "Separuh masa"))
             .addAction(act("FINISH", "Tamat"))
             .addAction(act("STOP", "Berhenti"))
-            .build()
+        val n = nb!!.build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else startForeground(1, n)
@@ -108,7 +117,6 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         handler = Handler(thread!!.looper)
         showOverlay()
         running = true
-        nextFill = System.currentTimeMillis() + 40000
         handler!!.post(loop)
         return START_NOT_STICKY
     }
@@ -120,18 +128,38 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
             t.setLanguage(Locale("id", "ID"))
         }
-        t.setSpeechRate(1.05f)
+        try {
+            val best = t.voices
+                ?.filter { it.locale.language == "ms" || it.locale.language == "in" }
+                ?.sortedWith(
+                    compareByDescending<android.speech.tts.Voice> { it.locale.language == "ms" }
+                        .thenByDescending { it.quality }
+                )
+                ?.firstOrNull()
+            if (best != null) t.voice = best
+        } catch (_: Exception) {}
         ttsReady = true
         say("Komentator sedia. Mulakan perlawanan!", true)
     }
 
-    private fun say(text: String, flush: Boolean = false) {
+    // mood: 0 biasa, 1 teruja (gol, keputusan), 2 perlahan (pantun)
+    private fun say(text: String, flush: Boolean = false, mood: Int = 0) {
         if (!ttsReady) return
-        tts?.speak(
-            text,
-            if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,
-            null, "u" + System.nanoTime()
-        )
+        val t = tts ?: return
+        when (mood) {
+            1 -> { t.setPitch(1.12f); t.setSpeechRate(1.2f) }
+            2 -> { t.setPitch(0.95f); t.setSpeechRate(0.88f) }
+            else -> { t.setPitch(1.0f); t.setSpeechRate(1.03f) }
+        }
+        val splitter = if (mood == 2) Regex("(?<=[.!?,])\\s+") else Regex("(?<=[.!?])\\s+")
+        val parts = text.split(splitter).filter { it.isNotBlank() }
+        parts.forEachIndexed { i, p ->
+            val q = if (flush && i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            t.speak(p, q, null, "u" + System.nanoTime())
+            if (i < parts.size - 1) {
+                t.playSilentUtterance(if (mood == 2) 350L else 180L, TextToSpeech.QUEUE_ADD, "p" + System.nanoTime())
+            }
+        }
     }
 
     private fun showOverlay() {
@@ -161,6 +189,14 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
     private fun show(msg: String) {
         main.post { info?.text = msg }
+        val now = System.currentTimeMillis()
+        if (now - lastNotifAt > 2000) {
+            lastNotifAt = now
+            try {
+                style?.bigText(msg)
+                nm?.notify(1, nb!!.setContentText(msg).build())
+            } catch (_: Exception) {}
+        }
     }
 
     private val loop = object : Runnable {
@@ -223,24 +259,21 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
     private fun handle(raw: String) {
         val t = raw.replace("\n", " ")
-        show(if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(70) + "  [${h}-${a}]")
+        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute")
 
-        if (ftRegex.containsMatchIn(t)) { finishMatch(); return }
-        if (htRegex.containsMatchIn(t)) halfTime()
+        if (ftRegex.containsMatchIn(t)) ftHits++ else ftHits = 0
+        if (htRegex.containsMatchIn(t)) htHits++ else htHits = 0
+        if (htHits >= 2) halfTime()
 
         timeRegex.find(t)?.let {
             val m = it.groupValues[1].toIntOrNull() ?: 0
             if (m in 0..130 && m > maxMinute) maxMinute = m
         }
 
-        val m = scoreRegex.find(t)
-        if (m == null) {
-            missCount++
-            if (missCount >= 8 && maxMinute >= 85) finishMatch()
-            maybeFill()
-            return
-        }
-        missCount = 0
+        // tamat hanya bila teks FT dikesan 2 kali berturut-turut dan skor sudah diketahui
+        if (ftHits >= 2 && h >= 0 && (maxMinute >= 80 || maxMinute == 0)) { finishMatch(); return }
+
+        val m = scoreRegex.find(t) ?: return
         val nh = m.groupValues[1].toInt()
         val na = m.groupValues[2].toInt()
         if (nh > 15 || na > 15) return
@@ -248,22 +281,27 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         if (nh == candH && na == candA) candCount++ else { candH = nh; candA = na; candCount = 1 }
         if (candCount < 2) return
 
-        if (h == -1) { h = nh; a = na; return }
+        if (h == -1) {
+            h = nh; a = na
+            nextFill = System.currentTimeMillis() + 45000
+            return
+        }
 
         if (nh == 0 && na == 0 && h + a > 0 && candCount >= 3) {
             h = 0; a = 0; ended = false; halfDone = false; maxMinute = 0
-            say(Commentary.kickoff(), true)
+            say(Commentary.kickoff(), true, 1)
+            nextFill = System.currentTimeMillis() + 45000
             return
         }
-        if (ended) return
-        if (nh == h && na == a) { maybeFill(); return }
+        if (nh == h && na == a) { if (!ended) maybeFill(); return }
 
         if (nh + na == h + a + 1 && nh >= h && na >= a) {
+            ended = false
             val left = nh > h
             h = nh; a = na
-            say(Commentary.goal(left, nh, na), true)
+            say(Commentary.goal(left, nh, na), true, 1)
             nextFill = System.currentTimeMillis() + 40000
-        } else if (candCount >= 4) {
+        } else if (!ended && candCount >= 4) {
             h = nh; a = na
         }
     }
@@ -289,7 +327,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         if (h < 0) { say("Wisel penamat dibunyikan! Terima kasih kerana mengikuti perlawanan ini.", true); return }
         val lines = Commentary.fullTime(h, a)
         lines.forEachIndexed { idx, s ->
-            say(s, idx == 0)
+            say(s, idx == 0, when (idx) { 0, 1 -> 1; 3 -> 2; else -> 0 })
             if (idx == 1 || idx == 2) tts?.playSilentUtterance(500, TextToSpeech.QUEUE_ADD, "s$idx")
         }
     }
