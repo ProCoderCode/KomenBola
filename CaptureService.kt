@@ -72,7 +72,12 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var candHome = ""
     private var candAway = ""
     private var candNames = 0
-    private var poss = 0          // 1 = MENYERANG, 2 = BERTAHAN
+    private var poss = 0          // 1 = MENYERANG, 2 = BERTAHAN, 3 = SEIMBANG
+    private var holder: String? = null
+    private var holderAt = 0L
+    private var candName = ""
+    private var candNameCount = 0
+    private var lastHolderSay = 0L
     private var possAt = 0L
     private var subOut: String? = null
     private var subIn: String? = null
@@ -293,17 +298,17 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             val pr = getSharedPreferences("p", MODE_PRIVATE)
             val w = img.width
             val hh = img.height
-            score = crop(bmp, w, hh, pr.getInt("left", 15), pr.getInt("top", 0), pr.getInt("right", 85), pr.getInt("bottom", 18))
+            score = crop(bmp, w, hh, pr.getInt("left", 2), pr.getInt("top", 0), pr.getInt("right", 40), pr.getInt("bottom", 12))
             tickN++
-            // kawasan tambahan dibaca bergilir: 1 = kotak PENGGANTI, 2 = label MENYERANG, 3 = skrin nama pasukan
-            kind = when (tickN % 3) {
-                0 -> if (homeName == null) 3 else 1
+            // kawasan tambahan dibaca bergilir: 1 = kotak PENGGANTI, 2 = label bola + nama pemain, 3 = skrin nama pasukan
+            kind = when (tickN % 4) {
+                0, 2 -> 2
                 1 -> 1
-                else -> 2
+                else -> if (homeName == null) 3 else 1
             }
             extra = when (kind) {
                 1 -> crop(bmp, w, hh, 24, 62, 76, 93)
-                2 -> crop(bmp, w, hh, 38, 92, 62, 100)
+                2 -> crop(bmp, w, hh, 38, 88, 62, 100)
                 else -> crop(bmp, w, hh, 18, 64, 82, 90)
             }
         } finally {
@@ -323,9 +328,39 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         val now = System.currentTimeMillis()
         when (kind) {
             2 -> {
-                val u = r.text.uppercase()
+                val txt = r.text
+                val u = txt.uppercase()
                 if (u.contains("MENYERANG")) { poss = 1; possAt = now }
                 else if (u.contains("BERTAHAN")) { poss = 2; possAt = now }
+                else if (u.contains("SEIMBANG")) { poss = 3; possAt = now }
+                val cand = txt.lines().map { it.replace(Regex("[0-9]+"), " ").trim() }
+                    .filter { l ->
+                        val up = l.uppercase()
+                        l.length >= 3 && l.any { c -> c.isLetter() } &&
+                            !up.contains("MENYERANG") && !up.contains("BERTAHAN") && !up.contains("SEIMBANG") &&
+                            l.all { c -> c.isLetter() || c == ' ' || c == '.' || c == '\'' || c == '-' }
+                    }
+                val raw = cand.lastOrNull()
+                if (raw != null) {
+                    var nm2 = raw.replace(Regex("^[A-Za-z]\\.\\s*"), "").trim()
+                    if (nm2.length > 20) nm2 = nm2.split(" ").last()
+                    if (nm2.length >= 3) {
+                        if (nm2 == candName) candNameCount++ else { candName = nm2; candNameCount = 1 }
+                        if (candNameCount >= 2) {
+                            if (holder != nm2) {
+                                val prev = holder
+                                holder = nm2
+                                if (prev != null && poss != 2 && now - lastHolderSay > 15000 &&
+                                    tts?.isSpeaking != true && !ended && h >= 0
+                                ) {
+                                    lastHolderSay = now
+                                    say(Players.change(nm2))
+                                }
+                            }
+                            holderAt = now
+                        }
+                    }
+                }
             }
             3 -> {
                 if (homeName != null) return
@@ -369,7 +404,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
     private fun handle(raw: String) {
         val t = raw.replace("\n", " ")
-        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute\nPasukan: ${homeName} lwn ${awayName}  Bola: $poss")
+        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute\nPasukan: ${homeName} lwn ${awayName}  Bola: $poss  Pemain: ${holder}")
 
         if (ftRegex.containsMatchIn(t)) ftHits++ else ftHits = 0
         if (htRegex.containsMatchIn(t)) htHits++ else htHits = 0
@@ -432,53 +467,4 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         val now = System.currentTimeMillis()
         if (now < nextFill) return
         nextFill = now + 14000 + Random.nextLong(10000)
-        if (tts?.isSpeaking == true) return
-        val early = now - matchStart < 90000 && maxMinute <= 12
-        val hn = homeName ?: "tuan rumah"
-        val an = awayName ?: "pasukan tamu"
-        val roll = Random.nextInt(100)
-        val line = if (early && roll < 70) {
-            Lines.early()
-        } else if (now - possAt < 10000 && poss != 0 && roll < 55) {
-            val atk = Random.nextInt(100) < 60
-            if (poss == 1) { if (atk) Lines.attack(hn) else Lines.defend(an) }
-            else { if (atk) Lines.attack(an) else Lines.defend(hn) }
-        } else when (Random.nextInt(100)) {
-            in 0..24 -> Extras.situation(h, a, maxMinute)
-            in 25..64 -> Lines.general()
-            in 65..84 -> Extras.filler()
-            else -> Commentary.filler()
-        }
-        say(line)
-    }
-
-    private fun checkMarks() {
-        if (h < 0 || ended) return
-        for (mk in marks) {
-            if (mk in spoken || mk > maxMinute) continue
-            spoken.add(mk)
-            if (maxMinute - mk <= 4) {
-                say(if (mk >= 90) Lines.extraTime() else Extras.milestone(mk, h, a), false, 1)
-                nextFill = System.currentTimeMillis() + 12000
-            }
-        }
-    }
-
-    private fun halfTime() {
-        if (halfDone || ended) return
-        halfDone = true
-        say(Lines.halfTime(), true)
-    }
-
-    private fun finishMatch() {
-        if (ended) return
-        ended = true
-        if (h < 0) { say("Wisel penamat dibunyikan! Terima kasih kerana mengikuti perlawanan ini.", true); return }
-        val lines = Commentary.fullTime(h, a)
-        lines.forEachIndexed { idx, s ->
-            say(s, idx == 0, when (idx) { 0, 1 -> 1; 3 -> 2; else -> 0 })
-            if (idx == 1 || idx == 2) tts?.playSilentUtterance(500, TextToSpeech.QUEUE_ADD, "s$idx")
-        }
-    }
-
-    override fun onDestroy() {
+ 
