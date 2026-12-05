@@ -16,11 +16,12 @@ class MainActivity : Activity() {
     private val fields = linkedMapOf<String, EditText>()
     private lateinit var filler: CheckBox
     private lateinit var spinner: Spinner
+    private lateinit var sideSpinner: Spinner
     private lateinit var pitchBar: SeekBar
     private lateinit var pitchLabel: TextView
     private var tts: TextToSpeech? = null
     private val voiceNames = mutableListOf("")
-    private val defs = linkedMapOf("top" to 0, "bottom" to 18, "left" to 15, "right" to 85)
+    private val defs = linkedMapOf("top" to 0, "bottom" to 12, "left" to 2, "right" to 40)
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -55,6 +56,12 @@ class MainActivity : Activity() {
             isChecked = p.getBoolean("filler", true)
         }
         root.addView(filler)
+
+        root.addView(tv("Pasukan yang awak kawal"))
+        sideSpinner = Spinner(this)
+        sideSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Pasukan kiri", "Pasukan kanan"))
+        sideSpinner.setSelection(p.getInt("mySide", 0))
+        root.addView(sideSpinner)
 
         root.addView(tv("Suara komentator"))
         spinner = Spinner(this)
@@ -126,6 +133,7 @@ class MainActivity : Activity() {
         ed.putBoolean("filler", filler.isChecked)
         ed.putString("voiceName", voiceNames.getOrNull(spinner.selectedItemPosition) ?: "")
         ed.putInt("pitch", pitchBar.progress + 70)
+        ed.putInt("mySide", sideSpinner.selectedItemPosition)
         ed.apply()
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
