@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.Locale
@@ -44,7 +45,6 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var info: TextView? = null
     private var curW = 0
     private var curH = 0
-    private var busy = false
     private var running = false
 
     // keadaan perlawanan
@@ -64,8 +64,21 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private var style: Notification.BigTextStyle? = null
     private var lastNotifAt = 0L
     private var lowCount = 0
+    private var matchStart = 0L
+    private var pending = 0
+    private var tickN = 0
+    private var homeName: String? = null
+    private var awayName: String? = null
+    private var candHome = ""
+    private var candAway = ""
+    private var candNames = 0
+    private var poss = 0          // 1 = MENYERANG, 2 = BERTAHAN
+    private var possAt = 0L
+    private var subOut: String? = null
+    private var subIn: String? = null
+    private var subAt = 0L
     private val spoken = mutableSetOf<Int>()
-    private val marks = listOf(5, 15, 30, 40, 60, 70, 80, 85, 88)
+    private val marks = listOf(5, 15, 30, 40, 60, 70, 80, 85, 88, 92, 105)
 
     private val ftRegex = Regex("\\bFT\\b|FULL\\s*TIME", RegexOption.IGNORE_CASE)
     private val htRegex = Regex("\\bHT\\b|HALF\\s*TIME", RegexOption.IGNORE_CASE)
@@ -152,9 +165,10 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     }
 
     // mood: 0 biasa, 1 teruja (gol, keputusan), 2 perlahan (pantun)
-    private fun say(text: String, flush: Boolean = false, mood: Int = 0) {
+    private fun say(text0: String, flush: Boolean = false, mood: Int = 0) {
         if (!ttsReady) return
         val t = tts ?: return
+        val text = local(text0)
         val base = getSharedPreferences("p", MODE_PRIVATE).getInt("pitch", 100) / 100f
         when (mood) {
             1 -> { t.setPitch(base * 1.12f); t.setSpeechRate(1.2f) }
@@ -170,6 +184,22 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
                 t.playSilentUtterance(if (mood == 2) 350L else 180L, TextToSpeech.QUEUE_ADD, "p" + System.nanoTime())
             }
         }
+    }
+
+    private fun nice(s: String): String =
+        s.trim().lowercase().split(" ").filter { it.isNotEmpty() }
+            .joinToString(" ") { w -> w.replaceFirstChar { c -> c.uppercase() } }
+
+    private fun local(t: String): String {
+        var s = t
+        val hn = homeName
+        val an = awayName
+        if (hn != null) s = s.replace(Regex("(?i)(pasukan )?tuan rumah"), hn)
+        if (an != null) {
+            s = s.replace(Regex("(?i)\\btetamu\\b"), an)
+            s = s.replace(Regex("(?i)(pasukan )?\\b(tamu|pelawat)\\b"), an)
+        }
+        return s
     }
 
     private fun showOverlay() {
@@ -240,36 +270,106 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun crop(bmp: Bitmap, w: Int, hh: Int, l: Int, t: Int, r: Int, b: Int): Bitmap {
+        val x = w * l / 100
+        val y = hh * t / 100
+        val cw = (w * (r - l) / 100).coerceAtLeast(10).coerceAtMost(w - x)
+        val ch = (hh * (b - t) / 100).coerceAtLeast(10).coerceAtMost(hh - y)
+        return Bitmap.createBitmap(bmp, x, y, cw, ch)
+    }
+
     private fun tick() {
         ensureReader()
-        if (busy) return
+        if (pending > 0) return
         val img = reader!!.acquireLatestImage() ?: return
-        val crop: Bitmap
+        val score: Bitmap
+        val extra: Bitmap
+        var kind = 0
         try {
             val p = img.planes[0]
             val rowPad = p.rowStride - p.pixelStride * img.width
             val bmp = Bitmap.createBitmap(img.width + rowPad / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(p.buffer)
             val pr = getSharedPreferences("p", MODE_PRIVATE)
-            val top = pr.getInt("top", 0); val bottom = pr.getInt("bottom", 18)
-            val left = pr.getInt("left", 15); val right = pr.getInt("right", 85)
-            val x = img.width * left / 100
-            val y = img.height * top / 100
-            val cw = (img.width * (right - left) / 100).coerceAtLeast(10).coerceAtMost(img.width - x)
-            val ch = (img.height * (bottom - top) / 100).coerceAtLeast(10).coerceAtMost(img.height - y)
-            crop = Bitmap.createBitmap(bmp, x, y, cw, ch)
+            val w = img.width
+            val hh = img.height
+            score = crop(bmp, w, hh, pr.getInt("left", 15), pr.getInt("top", 0), pr.getInt("right", 85), pr.getInt("bottom", 18))
+            tickN++
+            // kawasan tambahan dibaca bergilir: 1 = kotak PENGGANTI, 2 = label MENYERANG, 3 = skrin nama pasukan
+            kind = when (tickN % 3) {
+                0 -> if (homeName == null) 3 else 1
+                1 -> 1
+                else -> 2
+            }
+            extra = when (kind) {
+                1 -> crop(bmp, w, hh, 24, 62, 76, 93)
+                2 -> crop(bmp, w, hh, 38, 92, 62, 100)
+                else -> crop(bmp, w, hh, 18, 64, 82, 90)
+            }
         } finally {
             img.close()
         }
-        busy = true
-        recognizer.process(InputImage.fromBitmap(crop, 0))
-            .addOnSuccessListener { r -> handler?.post { busy = false; handle(r.text) } }
-            .addOnFailureListener { busy = false }
+        pending = 2
+        val k = kind
+        recognizer.process(InputImage.fromBitmap(score, 0))
+            .addOnSuccessListener { r -> handler?.post { pending--; handle(r.text) } }
+            .addOnFailureListener { handler?.post { pending-- } }
+        recognizer.process(InputImage.fromBitmap(extra, 0))
+            .addOnSuccessListener { r -> handler?.post { pending--; handleExtra(k, r) } }
+            .addOnFailureListener { handler?.post { pending-- } }
+    }
+
+    private fun handleExtra(kind: Int, r: Text) {
+        val now = System.currentTimeMillis()
+        when (kind) {
+            2 -> {
+                val u = r.text.uppercase()
+                if (u.contains("MENYERANG")) { poss = 1; possAt = now }
+                else if (u.contains("BERTAHAN")) { poss = 2; possAt = now }
+            }
+            3 -> {
+                if (homeName != null) return
+                val names = r.textBlocks.flatMap { it.lines }.mapNotNull { ln ->
+                    val s = ln.text.trim()
+                    val bb = ln.boundingBox
+                    if (bb == null || s.length < 3 || s.any { it.isDigit() } || s != s.uppercase()) null
+                    else if (s.startsWith("DLS") || s.contains("FRIENDLY") || s.contains("KETUK")) null
+                    else Pair(bb.centerX(), s)
+                }.sortedBy { it.first }
+                if (names.size >= 2) {
+                    val hn = nice(names.first().second)
+                    val an = nice(names.last().second)
+                    if (hn == candHome && an == candAway) candNames++ else { candHome = hn; candAway = an; candNames = 1 }
+                    if (candNames >= 2) {
+                        homeName = hn; awayName = an
+                        say(Lines.intro(hn, an), true)
+                    }
+                }
+            }
+            1 -> {
+                val text = r.text
+                if (!text.contains("GANTI", true)) return
+                if (now - subAt > 15000) { subOut = null; subIn = null }
+                subAt = now
+                val team = Regex("(?i)GANTI\\s*[-\u2013\u2014]\\s*([A-Za-z ]+)").find(text)?.groupValues?.get(1)?.trim()
+                val tm = if (team.isNullOrBlank()) "pasukan ini" else nice(team)
+                val names = Regex("[A-Z]\\.\\s?([A-Za-z'\\-]{3,})").findAll(text).map { it.groupValues[1] }.distinct().toList()
+                if (names.isEmpty()) return
+                val o = subOut
+                if (o == null) {
+                    subOut = names[0]
+                    say(Lines.subOut(tm, names[0]))
+                } else if (subIn == null) {
+                    val n2 = names.firstOrNull { !it.equals(o, true) }
+                    if (n2 != null) { subIn = n2; say(Lines.subIn(tm, o, n2)) }
+                }
+            }
+        }
     }
 
     private fun handle(raw: String) {
         val t = raw.replace("\n", " ")
-        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute")
+        show((if (t.isBlank()) "(tiada teks dikesan)" else "Baca: " + t.take(80)) + "\nSkor ${h}-${a}  Minit $maxMinute\nPasukan: ${homeName} lwn ${awayName}  Bola: $poss")
 
         if (ftRegex.containsMatchIn(t)) ftHits++ else ftHits = 0
         if (htRegex.containsMatchIn(t)) htHits++ else htHits = 0
@@ -277,10 +377,10 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
         timeRegex.find(t)?.let {
             val m = it.groupValues[1].toIntOrNull() ?: 0
-            val ok = (maxMinute == 0 && m in 1..95) || (m >= maxMinute && m <= maxMinute + 6)
+            val ok = (maxMinute == 0 && m in 1..125) || (m >= maxMinute && m <= maxMinute + 6)
             if (ok) {
                 maxMinute = m; lowCount = 0
-            } else if (m in 1..95 && m < maxMinute - 10) {
+            } else if (m in 1..125 && m < maxMinute - 10) {
                 lowCount++
                 if (lowCount >= 5) { maxMinute = m; lowCount = 0; spoken.clear() }
             }
@@ -300,14 +400,17 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
 
         if (h == -1) {
             h = nh; a = na
-            nextFill = System.currentTimeMillis() + 20000
+            matchStart = System.currentTimeMillis()
+            nextFill = matchStart + 12000
+            if (nh == 0 && na == 0 && maxMinute <= 3) say(Lines.kickoff(), true, 1)
             return
         }
 
         if (nh == 0 && na == 0 && h + a > 0 && candCount >= 3) {
             h = 0; a = 0; ended = false; halfDone = false; maxMinute = 0; spoken.clear()
-            say(Commentary.kickoff(), true, 1)
-            nextFill = System.currentTimeMillis() + 20000
+            matchStart = System.currentTimeMillis()
+            say(Lines.kickoff(), true, 1)
+            nextFill = matchStart + 20000
             return
         }
         if (nh == h && na == a) { if (!ended) maybeFill(); return }
@@ -330,9 +433,20 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
         if (now < nextFill) return
         nextFill = now + 14000 + Random.nextLong(10000)
         if (tts?.isSpeaking == true) return
-        val line = when (Random.nextInt(100)) {
-            in 0..39 -> Extras.situation(h, a, maxMinute)
-            in 40..69 -> Extras.filler()
+        val early = now - matchStart < 90000 && maxMinute <= 12
+        val hn = homeName ?: "tuan rumah"
+        val an = awayName ?: "pasukan tamu"
+        val roll = Random.nextInt(100)
+        val line = if (early && roll < 70) {
+            Lines.early()
+        } else if (now - possAt < 10000 && poss != 0 && roll < 55) {
+            val atk = Random.nextInt(100) < 60
+            if (poss == 1) { if (atk) Lines.attack(hn) else Lines.defend(an) }
+            else { if (atk) Lines.attack(an) else Lines.defend(hn) }
+        } else when (Random.nextInt(100)) {
+            in 0..24 -> Extras.situation(h, a, maxMinute)
+            in 25..64 -> Lines.general()
+            in 65..84 -> Extras.filler()
             else -> Commentary.filler()
         }
         say(line)
@@ -344,7 +458,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
             if (mk in spoken || mk > maxMinute) continue
             spoken.add(mk)
             if (maxMinute - mk <= 4) {
-                say(Extras.milestone(mk, h, a), false, 1)
+                say(if (mk >= 90) Lines.extraTime() else Extras.milestone(mk, h, a), false, 1)
                 nextFill = System.currentTimeMillis() + 12000
             }
         }
@@ -353,7 +467,7 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     private fun halfTime() {
         if (halfDone || ended) return
         halfDone = true
-        say(Commentary.halfTime(), true)
+        say(Lines.halfTime(), true)
     }
 
     private fun finishMatch() {
@@ -368,15 +482,3 @@ class CaptureService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        running = false
-        handler?.removeCallbacksAndMessages(null)
-        try { info?.let { wm?.removeView(it) } } catch (_: Exception) {}
-        try { vd?.release() } catch (_: Exception) {}
-        try { reader?.close() } catch (_: Exception) {}
-        try { projection?.stop() } catch (_: Exception) {}
-        tts?.stop(); tts?.shutdown()
-        recognizer.close()
-        thread?.quitSafely()
-        super.onDestroy()
-    }
-}
